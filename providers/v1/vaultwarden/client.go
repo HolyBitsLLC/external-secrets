@@ -60,6 +60,13 @@ type vaultwardenCipher struct {
 	Attachments    []cipherAttachment `json:"attachments"`
 	DeletedDate    interface{}        `json:"deletedDate"`
 	OrganizationID interface{}        `json:"organizationId"` // nil=personal, string UUID=org
+	// Key is the item's OPTIONAL per-item key: a 64-byte AES+HMAC key
+	// wrapped as an EncString under the scope key (org key for org items,
+	// user key otherwise). When present it — not the scope key — encrypts
+	// Name, Notes and Fields, so every decrypt of those must use it.
+	// Ignoring it makes such items undecryptable, which the name-matching
+	// path reports as "not found" (see keysFor).
+	Key string `json:"key"`
 	// CollectionIDs are the organization collections this item belongs to.
 	// Null/absent for personal items.
 	CollectionIDs []string `json:"collectionIds"`
@@ -178,6 +185,9 @@ type cipherCreateBody struct {
 	SecureNote     *secureNoteObj `json:"secureNote,omitempty"`
 	FolderID       interface{}    `json:"folderId"`
 	OrganizationID interface{}    `json:"organizationId"`
+	// Key echoes an existing per-item key back on update so the server keeps
+	// it while the body's ciphertext is encrypted with it. Omitted on create.
+	Key string `json:"key,omitempty"`
 }
 
 type secureNoteObj struct {
@@ -201,17 +211,67 @@ type cachedToken struct {
 	rsaPriv *rsa.PrivateKey
 }
 
-// keysFor returns the encryption + MAC keys to use for the given cipher
-// under the current scope. Because filterCiphersByScope guarantees a
-// single scope is visible per cachedToken, keysFor effectively returns
-// the personal keys when no org is configured and the org keys
-// otherwise. The cipher's organizationId is used as a tie-break only
-// if a future change relaxes the scope filter.
+// keysFor returns the encryption + MAC keys to use for the given cipher.
+//
+// Bitwarden items may carry their own per-item key (`cipher.key`): 64 bytes of
+// AES key + HMAC key, wrapped as an EncString under the scope key. When that
+// blob is present it encrypts the cipher's Name/Notes/Fields, so it must be
+// unwrapped and used in place of the scope keys. Clients — and the Bitwarden
+// CSI provider — attach such a key when an item is moved between vaults or
+// collections and (for attachments) shared; Vaultwarden itself never re-wraps
+// the existing ciphertext when it does.
+//
+// Getting this wrong is silent, not loud: cipherName treats a decryption
+// failure as "this cipher is not the one you asked for", so an item wrapped
+// with its own key surfaces as `secret "k8s/..." not found` even though the
+// item exists and the machine account may read it fine through another
+// provider.
+//
+// An unwrap failure falls back to the scope keys rather than erroring: keysFor
+// is on hot paths (including cipherName, which has no error return) and the
+// pre-existing behaviour — attempt the decrypt, let the caller's handling
+// apply — is strictly no worse than refusing the item here.
 func (t *cachedToken) keysFor(c vaultwardenCipher) (enc, mac []byte) {
+	enc, mac = t.scopeKeys(c)
+	if c.Key == "" {
+		return enc, mac
+	}
+	itemEnc, itemMac, err := unwrapItemKey(c.Key, enc, mac)
+	if err != nil {
+		return enc, mac
+	}
+	return itemEnc, itemMac
+}
+
+// scopeKeys returns the org keys for an org cipher and the user keys otherwise.
+// Because filterCiphersByScope guarantees a single scope is visible per
+// cachedToken, this is unambiguous in practice; the cipher's organizationId is
+// the tie-break if a future change relaxes the scope filter.
+func (t *cachedToken) scopeKeys(c vaultwardenCipher) (enc, mac []byte) {
 	if t.orgID != "" && cipherOrgID(c) == t.orgID {
 		return t.orgEncKey, t.orgMacKey
 	}
 	return t.symEncKey, t.symMacKey
+}
+
+// unwrapItemKey decrypts a cipher's per-item key blob with the scope key and
+// splits the 64-byte plaintext into its AES and HMAC halves, mirroring
+// unlockOrgKey. The intermediate plaintext is zeroed before return.
+func unwrapItemKey(blob string, encKey, macKey []byte) (itemEnc, itemMac []byte, err error) {
+	plain, err := crypto.DecryptStringBytes(blob, encKey, macKey)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(plain) != 64 {
+		zeroBytes(plain)
+		return nil, nil, fmt.Errorf("vaultwarden: item key has unexpected length %d", len(plain))
+	}
+	itemEnc = make([]byte, 32)
+	itemMac = make([]byte, 32)
+	copy(itemEnc, plain[:32])
+	copy(itemMac, plain[32:])
+	zeroBytes(plain)
+	return itemEnc, itemMac, nil
 }
 
 // invalidate zeros all key material in place and clears the cached
@@ -776,15 +836,17 @@ func (c *Client) PushSecret(ctx context.Context, secret *corev1.Secret, data esv
 		return err
 	}
 	cipherName := data.GetRemoteKey()
-	bodyBytes, err := c.buildCipherBody(cipherName, string(value), t)
-	if err != nil {
-		return err
-	}
 	ciphers, err := c.listCiphersWithToken(ctx, accessToken)
 	if err != nil {
 		return err
 	}
 	existing, err := findUniqueCipherByName(ciphers, cipherName, t)
+	if err != nil {
+		return err
+	}
+	// Built after the lookup so an update can encrypt with the item's own
+	// per-item key instead of the scope key.
+	bodyBytes, err := c.buildCipherBody(cipherName, string(value), existing, t)
 	if err != nil {
 		return err
 	}
@@ -827,11 +889,20 @@ func buildPushValue(secret *corev1.Secret, data esv1.PushSecretData) ([]byte, er
 // buildCipherBody encrypts the cipher name and notes and serialises the body.
 // When t.orgID is set, the cipher is encrypted with the org's symkey and
 // tagged with the org's UUID so Vaultwarden stores it in the org vault.
-func (c *Client) buildCipherBody(name, notes string, t *cachedToken) ([]byte, error) {
-	// Pick encryption keys based on scope.
-	enc, mac := t.symEncKey, t.symMacKey
-	if t.orgID != "" {
+//
+// existing is the cipher being updated, or nil when creating. An update must
+// keep using the item's own per-item key when it has one: encrypting under the
+// scope key while `key` stays set would leave the item readable by neither
+// key, and the stored `key` is therefore echoed back unchanged.
+func (c *Client) buildCipherBody(name, notes string, existing *vaultwardenCipher, t *cachedToken) ([]byte, error) {
+	var enc, mac []byte
+	switch {
+	case existing != nil:
+		enc, mac = t.keysFor(*existing)
+	case t.orgID != "":
 		enc, mac = t.orgEncKey, t.orgMacKey
+	default:
+		enc, mac = t.symEncKey, t.symMacKey
 	}
 
 	encName, err := crypto.EncryptString(name, enc, mac)
@@ -847,6 +918,9 @@ func (c *Client) buildCipherBody(name, notes string, t *cachedToken) ([]byte, er
 		Name:       encName,
 		Notes:      encNotes,
 		SecureNote: &secureNoteObj{Type: 0},
+	}
+	if existing != nil && existing.Key != "" {
+		body.Key = existing.Key
 	}
 	if t.orgID != "" {
 		body.OrganizationID = t.orgID
