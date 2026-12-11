@@ -47,11 +47,24 @@ type fakeVault struct {
 	// attachments maps "cipherID/attachmentID" to the raw (still encrypted)
 	// blob the server would serve; a missing key yields 404.
 	attachments map[string][]byte
+	// attachmentURLs maps "cipherID/attachmentID" to a metadata envelope url.
+	// When set, the API attachment route answers with Vaultwarden's JSON
+	// metadata instead of bytes, and attachmentBytes holds what that url serves.
+	attachmentURLs  map[string]string
+	attachmentBytes map[string][]byte
+	// attachmentURLHeaders records the Authorization header seen by the byte
+	// url handler, so a test can assert the session token is not forwarded.
+	attachmentURLHeaders []string
 }
 
 func newFakeVault(t *testing.T) *fakeVault {
 	t.Helper()
-	f := &fakeVault{calls: map[string]int{}, attachments: map[string][]byte{}}
+	f := &fakeVault{
+		calls:           map[string]int{},
+		attachments:     map[string][]byte{},
+		attachmentURLs:  map[string]string{},
+		attachmentBytes: map[string][]byte{},
+	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/sync", func(w http.ResponseWriter, _ *http.Request) {
@@ -63,9 +76,27 @@ func newFakeVault(t *testing.T) *fakeVault {
 	})
 	mux.HandleFunc("GET /api/ciphers/{id}/attachment/{attID}", func(w http.ResponseWriter, r *http.Request) {
 		f.inc("attachment")
+		pair := r.PathValue("id") + "/" + r.PathValue("attID")
 		f.mu.Lock()
-		blob, ok := f.attachments[r.PathValue("id")+"/"+r.PathValue("attID")]
+		metaURL, viaMetadata := f.attachmentURLs[pair]
+		blob, ok := f.attachments[pair]
 		f.mu.Unlock()
+		if viaMetadata {
+			// Mirror Attachment::to_json in Vaultwarden 1.37.1. Constructing the
+			// envelope independently of the provider's decoder is the point: the
+			// old fixture repeated the provider's raw-bytes assumption, which is
+			// why the break shipped.
+			writeJSON(t, w, attachmentMetadataJSON{
+				ID:       r.PathValue("attID"),
+				URL:      metaURL,
+				FileName: "2.fixture",
+				Size:     "0",
+				SizeName: "0 Bytes",
+				Key:      nil,
+				Object:   "attachment",
+			})
+			return
+		}
 		if !ok {
 			w.WriteHeader(http.StatusNotFound)
 			return
@@ -73,6 +104,24 @@ func newFakeVault(t *testing.T) *fakeVault {
 		w.Header().Set("Content-Type", "application/octet-stream")
 		if _, err := w.Write(blob); err != nil {
 			t.Errorf("fake vault: writing attachment: %v", err)
+		}
+	})
+	mux.HandleFunc("GET /attachments/{id}/{attID}", func(w http.ResponseWriter, r *http.Request) {
+		f.inc("attachment_bytes")
+		pair := r.PathValue("id") + "/" + r.PathValue("attID")
+		f.mu.Lock()
+		if auth := r.Header.Get("Authorization"); auth != "" {
+			f.attachmentURLHeaders = append(f.attachmentURLHeaders, auth)
+		}
+		blob, ok := f.attachmentBytes[pair]
+		f.mu.Unlock()
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		if _, err := w.Write(blob); err != nil {
+			t.Errorf("fake vault: writing attachment bytes: %v", err)
 		}
 	})
 	mux.HandleFunc("POST /api/ciphers", func(w http.ResponseWriter, _ *http.Request) {
@@ -127,11 +176,52 @@ func (f *fakeVault) setCollections(collections ...collectionEntry) {
 }
 
 // setAttachment registers the raw (still encrypted) blob the fake server serves
-// for a given cipher/attachment pair.
+// for a given cipher/attachment pair. This is the legacy raw-bytes response
+// shape, kept for the fallback path.
 func (f *fakeVault) setAttachment(cipherID, attachmentID string, blob []byte) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.attachments[cipherID+"/"+attachmentID] = blob
+}
+
+// attachmentMetadataJSON is an independent model of the JSON Vaultwarden
+// 1.37.1's Attachment::to_json returns. It intentionally spells out every field
+// the server sends, including the ones the provider ignores, so a fixture
+// change tracks the server rather than the provider's decoder.
+type attachmentMetadataJSON struct {
+	ID       string `json:"id"`
+	URL      string `json:"url"`
+	FileName string `json:"fileName"`
+	Size     string `json:"size"`
+	SizeName string `json:"sizeName"`
+	Key      any    `json:"key"`
+	Object   string `json:"object"`
+}
+
+// setAttachmentViaMetadata registers the encrypted blob behind a separate byte
+// url and makes the API attachment route answer with Vaultwarden's metadata
+// envelope, as the deployed 1.37.1 server does.
+func (f *fakeVault) setAttachmentViaMetadata(cipherID, attachmentID string, blob []byte) {
+	f.setAttachmentViaMetadataURL(cipherID, attachmentID, blob,
+		f.srv.URL+"/attachments/"+cipherID+"/"+attachmentID+"?token=test-token")
+}
+
+// setAttachmentViaMetadataURL is setAttachmentViaMetadata with an explicit
+// envelope url, for relative-url and scheme-validation tests.
+func (f *fakeVault) setAttachmentViaMetadataURL(cipherID, attachmentID string, blob []byte, url string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	pair := cipherID + "/" + attachmentID
+	f.attachmentBytes[pair] = blob
+	f.attachmentURLs[pair] = url
+}
+
+// attachmentURLAuthorization returns the Authorization header values the byte
+// url handler observed, in request order.
+func (f *fakeVault) attachmentURLAuthorization() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.attachmentURLHeaders...)
 }
 
 // testKeys are the deterministic symmetric key bytes every harness client uses.

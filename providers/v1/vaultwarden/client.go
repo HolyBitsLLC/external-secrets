@@ -23,9 +23,12 @@ import (
 	"context"
 	"crypto/rsa"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
+	neturl "net/url"
 	"regexp"
 	"sort"
 	"strings"
@@ -632,14 +635,33 @@ func findAttachment(cipher *vaultwardenCipher, ref string, t *cachedToken) (*cip
 	}
 }
 
-// downloadAttachment fetches the raw, still-encrypted attachment blob from
-// GET /api/ciphers/{cipherId}/attachment/{attachmentId}. That endpoint serves
-// the bytes directly for local storage and redirects (followed transparently by
-// http.Client) when the server delegates to object storage, so the cipher's
-// pre-signed attachment URL is not used directly.
+// attachmentDownload is the JSON envelope Vaultwarden returns from
+// GET /api/ciphers/{cipherId}/attachment/{attachmentId}.
+//
+// Vaultwarden >= 1.37 answers that route with metadata, not the encrypted blob:
+// `src/api/core/ciphers.rs::get_attachment` returns
+// `Json(attachment.to_json(...))`, whose shape is
+// `{id, url, fileName, size, sizeName, key, object}`. The bytes live at `url` —
+// `/attachments/{cipherId}/{attachmentId}?token=…` for local storage, or a
+// pre-signed object-storage URI. The fields not consumed here are deliberately
+// absent; decoding ignores unknown keys.
+type attachmentDownload struct {
+	ID     string `json:"id"`
+	URL    string `json:"url"`
+	Object string `json:"object"`
+}
+
+// downloadAttachment fetches the raw, still-encrypted attachment blob.
+//
+// It GETs the cipher attachment route and then follows the JSON metadata
+// envelope Vaultwarden serves (see attachmentDownload). Servers that return the
+// bytes directly from that route — older Vaultwarden builds and some
+// self-hosted configurations — are still supported: the body is treated as
+// ciphertext unless it decodes as metadata carrying a url. The returned bytes
+// are always the encrypted blob, so the caller's DecryptBlob step is unchanged.
 func (c *Client) downloadAttachment(ctx context.Context, accessToken, cipherID, attachmentID string) ([]byte, error) {
-	url := fmt.Sprintf("%s/api/ciphers/%s/attachment/%s", strings.TrimRight(c.provider.URL, "/"), cipherID, attachmentID)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	endpoint := fmt.Sprintf("%s/api/ciphers/%s/attachment/%s", strings.TrimRight(c.provider.URL, "/"), cipherID, attachmentID)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, fmt.Errorf("vaultwarden: building attachment request: %w", err)
 	}
@@ -654,7 +676,107 @@ func (c *Client) downloadAttachment(ctx context.Context, accessToken, cipherID, 
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("vaultwarden: attachment download returned status %d", resp.StatusCode)
 	}
-	blob, err := io.ReadAll(io.LimitReader(resp.Body, maxAttachmentBytes+1))
+	body, err := readAttachmentBody(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	if meta, ok := parseAttachmentDownload(resp.Header.Get("Content-Type"), body); ok {
+		return c.fetchAttachmentBlob(ctx, meta.URL)
+	}
+	return body, nil
+}
+
+// parseAttachmentDownload recognises Vaultwarden's JSON metadata envelope. It
+// only attempts a decode when the server labels the body JSON (or the body
+// itself starts with a `{`) and requires a non-empty url, so raw ciphertext —
+// arbitrary bytes — is never misread as metadata. A JSON content type whose
+// body does not decode falls back to raw-bytes handling rather than failing.
+func parseAttachmentDownload(contentType string, body []byte) (attachmentDownload, bool) {
+	var meta attachmentDownload
+	mediaType, _, err := mime.ParseMediaType(contentType)
+	jsonish := err == nil && (mediaType == "application/json" || strings.HasSuffix(mediaType, "+json"))
+	if !jsonish && !bytes.HasPrefix(bytes.TrimSpace(body), []byte("{")) {
+		return meta, false
+	}
+	if err := json.Unmarshal(body, &meta); err != nil || meta.URL == "" {
+		return meta, false
+	}
+	return meta, true
+}
+
+// fetchAttachmentBlob downloads the encrypted blob from the url carried in the
+// metadata envelope.
+//
+// It deliberately sends no Authorization header. For object storage that url is
+// a pre-signed URI on a third-party host, so forwarding the Vaultwarden session
+// token would leak a vault credential to that host. The url embeds its own
+// short-lived token for local storage. Only http(s) targets are accepted so a
+// malicious or compromised envelope cannot make the provider read a file:// or
+// other scheme.
+func (c *Client) fetchAttachmentBlob(ctx context.Context, rawURL string) ([]byte, error) {
+	target, err := c.resolveAttachmentURL(rawURL)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		return nil, fmt.Errorf("vaultwarden: building attachment url request: %w", redactAttachmentURLError(err))
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("vaultwarden: downloading attachment url: %w", redactAttachmentURLError(err))
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("vaultwarden: attachment url returned status %d", resp.StatusCode)
+	}
+	return readAttachmentBody(resp.Body)
+}
+
+// resolveAttachmentURL turns the metadata url into an absolute http(s) URL.
+// Vaultwarden builds it from the configured domain or the request host, so it
+// is normally absolute; a relative or scheme-relative value is resolved against
+// the configured provider URL instead of being rejected.
+func (c *Client) resolveAttachmentURL(rawURL string) (string, error) {
+	u, err := neturl.Parse(rawURL)
+	if err != nil {
+		return "", fmt.Errorf("vaultwarden: parsing attachment url: %w", redactAttachmentURLError(err))
+	}
+	if u.IsAbs() {
+		if u.Scheme != "http" && u.Scheme != "https" {
+			return "", fmt.Errorf("vaultwarden: attachment url has unsupported scheme %q", u.Scheme)
+		}
+		return u.String(), nil
+	}
+
+	base, err := neturl.Parse(c.provider.URL)
+	if err != nil {
+		return "", fmt.Errorf("vaultwarden: parsing provider url: %w", err)
+	}
+	resolved := base.ResolveReference(u)
+	if resolved.Scheme != "http" && resolved.Scheme != "https" {
+		return "", fmt.Errorf("vaultwarden: attachment url has unsupported scheme %q", resolved.Scheme)
+	}
+	return resolved.String(), nil
+}
+
+// redactAttachmentURLError strips the wrapped *url.Error, whose Error() string
+// includes the full request URL. The metadata url can carry a short-lived
+// download token, so it must never appear in an error returned to the operator.
+func redactAttachmentURLError(err error) error {
+	var urlErr *neturl.Error
+	if errors.As(err, &urlErr) && urlErr.Err != nil {
+		return urlErr.Err
+	}
+	return err
+}
+
+// readAttachmentBody reads at most maxAttachmentBytes, mirroring the cap the
+// provider has always applied so a hostile or misconfigured server cannot
+// exhaust controller memory.
+func readAttachmentBody(r io.Reader) ([]byte, error) {
+	blob, err := io.ReadAll(io.LimitReader(r, maxAttachmentBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("vaultwarden: reading attachment: %w", err)
 	}
